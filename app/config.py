@@ -50,7 +50,7 @@ class RateLimit(Section):
     enabled: bool = True
     tokens_per_minute: int = Field(default=600_000, gt=0)
     safety_headroom_percent: float = Field(default=10, ge=0, lt=100)
-    proactive_throttling: bool = True
+    proactive_throttling: bool = False
     shared_cooldown: bool = True
     default_output_tokens: int = Field(default=4096, ge=0)
 
@@ -66,19 +66,19 @@ class Retry(Section):
     max_attempts: int = Field(default=20, ge=1, le=100)
     initial_backoff_seconds: float = Field(default=2, gt=0)
     max_fallback_backoff_seconds: float = Field(default=60, gt=0)
-    jitter_seconds: float = Field(default=0.25, ge=0)
+    jitter_seconds: float = Field(default=0, ge=0)
 
 
 class Queue(Section):
     max_pending_requests: int = Field(default=1000, ge=1)
     max_concurrent_upstream_requests: int = Field(default=20, ge=1)
     max_wait_seconds: float = Field(default=300, gt=0)
-    admission_spacing_seconds: float = Field(default=0.05, gt=0)
+    admission_spacing_seconds: float = Field(default=0, ge=0)
 
 
 class Timeouts(Section):
     connect_seconds: float = Field(default=30, gt=0)
-    upstream_read_seconds: float = Field(default=600, gt=0)
+    upstream_read_seconds: float | None = Field(default=None, gt=0)
     overall_request_seconds: float = Field(default=600, gt=0)
 
 

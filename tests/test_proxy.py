@@ -31,7 +31,12 @@ async def test_charge_only_if_provider_may_have_received_request(error, charged)
         pass
 
     gateway = proxy.Gateway(
-        Settings.model_validate({"upstream": {"base_url": "https://example.invalid"}})
+        Settings.model_validate(
+            {
+                "upstream": {"base_url": "https://example.invalid"},
+                "rate_limit": {"proactive_throttling": True},
+            }
+        )
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as client:
         scope = {

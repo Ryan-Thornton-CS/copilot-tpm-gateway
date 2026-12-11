@@ -126,9 +126,12 @@ class Downstream:
     def __init__(self, send: Send):
         self.send = send
         self.started = False
+        self.pre_response_timeout: asyncio.Timeout | None = None
         self.saved_rejection: BufferedResponse | None = None
 
     async def start(self, status: int, headers: HeaderList) -> None:
+        if self.pre_response_timeout is not None:
+            self.pre_response_timeout.reschedule(None)
         self.started = True
         await self.send({"type": "http.response.start", "status": status, "headers": headers})
 
@@ -367,9 +370,13 @@ class Gateway:
         deadline: float,
     ) -> None:
         try:
-            async with asyncio.timeout_at(deadline):
-                await self.attempts(scope, downstream, upload, cost, deadline)
-                return
+            async with asyncio.timeout_at(deadline) as timeout:
+                downstream.pre_response_timeout = timeout
+                try:
+                    await self.attempts(scope, downstream, upload, cost, deadline)
+                    return
+                finally:
+                    downstream.pre_response_timeout = None
         except QueueFull:
             status, code = 503, "gateway_queue_full"
         except QueueTimeout:

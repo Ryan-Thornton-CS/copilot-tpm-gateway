@@ -12,7 +12,7 @@ rate_limit:
   enabled: true
   tokens_per_minute: 600000
   safety_headroom_percent: 10
-  proactive_throttling: true
+  proactive_throttling: false
   shared_cooldown: true
   default_output_tokens: 4096
 
@@ -21,18 +21,18 @@ retry:
   max_attempts: 20 # Includes the initial attempt.
   initial_backoff_seconds: 2
   max_fallback_backoff_seconds: 60
-  jitter_seconds: 0.25 # Additive; use 0 to disable.
+  jitter_seconds: 0 # Optional extra delay beyond the retry wait.
 
 queue:
   max_pending_requests: 1000
   max_concurrent_upstream_requests: 20
   max_wait_seconds: 300
-  admission_spacing_seconds: 0.05 # Stagger a quota/cooldown backlog, not ordinary starts.
+  admission_spacing_seconds: 0 # Optional spacing when draining a quota/cooldown backlog.
 
 timeouts:
   connect_seconds: 30
-  upstream_read_seconds: 600
-  overall_request_seconds: 600
+  upstream_read_seconds: null # Optional upstream read inactivity timeout.
+  overall_request_seconds: 600 # Deadline before forwarding response headers.
 
 buffers:
   max_body_bytes: 33554432

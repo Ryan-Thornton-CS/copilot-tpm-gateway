@@ -72,9 +72,8 @@ async def gateway(upstream, **overrides):
     async with serve_http(upstream) as url:
         settings = {
             "upstream": {"base_url": url},
-            "rate_limit": {"proactive_throttling": False},
-            "retry": {"jitter_seconds": 0, "initial_backoff_seconds": 0.05},
-            "queue": {"admission_spacing_seconds": 0.001, "max_wait_seconds": 2},
+            "retry": {"initial_backoff_seconds": 0.05},
+            "queue": {"max_wait_seconds": 2},
             "timeouts": {"overall_request_seconds": 4},
         }
         for section, values in overrides.items():
@@ -523,6 +522,23 @@ async def test_proactive_reservation_blocks_then_usage_reconciliation_releases_c
         await metrics_when(client, active=0, queued=0)
 
 
+async def test_default_mode_does_not_queue_based_on_local_token_estimate():
+    calls = []
+
+    async def upstream(scope, receive, send):
+        await request_body(receive)
+        calls.append(scope["path"])
+        await json_response(send, 200, {"usage": {"total_tokens": 600_000}})
+
+    async with gateway(upstream, rate_limit={"tokens_per_minute": 1}) as client:
+        assert (await client.post("/first", json={"max_tokens": 400})).status_code == 200
+        assert (await client.post("/second", json={"max_tokens": 400})).status_code == 200
+        metrics = await metrics_when(client, successful=2)
+        assert metrics["capacity"] is None
+        assert metrics["estimated_tokens"] == 0
+    assert calls == ["/first", "/second"]
+
+
 async def test_concurrent_sse_is_forwarded_incrementally_and_byte_identically():
     first = b'event: inference\r\ndata: { "reasoning": "thinking" }\r\n\r\n'
     rest = (
@@ -699,6 +715,41 @@ async def test_queue_backpressure_then_resource_cleanup():
         await metrics_when(client, active=0, queued=0)
         assert (await client.post("/room-again")).status_code == 200
     assert calls == ["/first", "/queued", "/room-again"]
+
+
+async def test_started_stream_can_outlive_pre_response_deadline():
+    finish = asyncio.Event()
+    first = b"data: first\n\n"
+    last = b"data: last\n\n"
+
+    async def upstream(scope, receive, send):
+        await request_body(receive)
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        await send({"type": "http.response.body", "body": first, "more_body": True})
+        await finish.wait()
+        await send({"type": "http.response.body", "body": last})
+
+    async with gateway(upstream, timeouts={"overall_request_seconds": 0.5}) as client:
+        try:
+            async with client.stream("POST", "/model") as response:
+                assert response.status_code == 200
+                chunks = response.aiter_raw()
+                received = bytearray()
+                while len(received) < len(first):
+                    received.extend(await anext(chunks))
+                assert received == first
+                await asyncio.sleep(0.6)
+                finish.set()
+                assert b"".join([chunk async for chunk in chunks]) == last
+        finally:
+            finish.set()
+        await metrics_when(client, successful=1, retries=0)
 
 
 async def test_gateway_does_not_replay_inference_after_downstream_stream_starts():
