@@ -1,0 +1,46 @@
+server:
+  host: 127.0.0.1
+  port: 8000
+
+upstream:
+  # Only scheme and authority here; Copilot's URL supplies the unchanged API path.
+  base_url: "${UPSTREAM_BASE_URL}"
+  http2: false
+  # ca_file: /path/to/additional-trusted-ca.pem
+
+rate_limit:
+  enabled: true
+  tokens_per_minute: 600000
+  safety_headroom_percent: 10
+  proactive_throttling: true
+  shared_cooldown: true
+  default_output_tokens: 4096
+
+retry:
+  enabled: true
+  max_attempts: 20 # Includes the initial attempt.
+  initial_backoff_seconds: 2
+  max_fallback_backoff_seconds: 60
+  jitter_seconds: 0.25 # Additive; use 0 to disable.
+
+queue:
+  max_pending_requests: 1000
+  max_concurrent_upstream_requests: 20
+  max_wait_seconds: 300
+  admission_spacing_seconds: 0.05
+
+timeouts:
+  connect_seconds: 30
+  upstream_read_seconds: 600
+  overall_request_seconds: 600
+
+buffers:
+  max_body_bytes: 33554432
+  spool_memory_bytes: 262144
+  max_buffered_bytes: 536870912
+  error_bytes: 65536
+  usage_bytes: 262144
+  estimate_bytes: 262144
+
+logging:
+  level: INFO

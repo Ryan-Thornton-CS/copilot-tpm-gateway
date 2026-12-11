@@ -1,0 +1,96 @@
+import asyncio
+import time
+from itertools import pairwise
+from unittest import IsolatedAsyncioTestCase
+
+from app.quota import Coordinator, QueueFull, QueueTimeout
+
+
+class CoordinatorTests(IsolatedAsyncioTestCase):
+    async def test_shared_cooldown_can_extend_and_release_in_fifo_order(self):
+        quota = Coordinator(capacity=None, concurrency=10, pending=10, spacing=0.02)
+        started = []
+
+        async def request(number):
+            permit = await quota.acquire(0, deadline=time.monotonic() + 2)
+            started.append((number, time.monotonic()))
+            permit.release()
+
+        quota.cooldown(time.monotonic() + 0.04)
+        requests = [asyncio.create_task(request(number)) for number in range(5)]
+        await asyncio.sleep(0)
+        self.assertEqual(quota.snapshot()["queued"], 5)
+        extension = time.monotonic() + 0.07
+        quota.cooldown(extension)
+        quota.cooldown(extension - 0.02)
+        await asyncio.gather(*requests)
+
+        self.assertEqual([number for number, _ in started], list(range(5)))
+        self.assertGreaterEqual(started[0][1], extension)
+        for (_, earlier), (_, later) in pairwise(started):
+            self.assertGreaterEqual(later - earlier, 0.019)
+        self.assertEqual(quota.snapshot()["active"], 0)
+
+    async def test_reconciliation_creates_debt_and_rejections_release_it(self):
+        quota = Coordinator(capacity=20, concurrency=2, pending=2, spacing=0, window=0.05)
+        deadline = time.monotonic() + 2
+        first = await quota.acquire(10, deadline=deadline)
+        self.assertEqual(quota.snapshot()["reserved_tokens"], 10)
+        # Authoritative usage supersedes the reservation even when above capacity.
+        settled_at = time.monotonic()
+        first.release(25)
+        first.release()  # Closing the same permit twice does not alter accounting.
+        self.assertEqual(quota.snapshot()["estimated_tokens"], 25)
+        second = await quota.acquire(10, deadline=deadline)
+        self.assertGreaterEqual(time.monotonic() - settled_at, 0.05)
+        second.release(12, rejected=True)
+        self.assertEqual(quota.snapshot()["estimated_tokens"], 0)
+
+    async def test_active_estimate_persists_beyond_rolling_window(self):
+        now = iter([0, 120]).__next__
+        quota = Coordinator(capacity=20, concurrency=2, pending=2, spacing=0, clock=now)
+        await quota.acquire(12, deadline=150)
+        self.assertEqual(quota.snapshot()["estimated_tokens"], 12)
+
+    async def test_oversized_head_eventually_runs_before_small_request(self):
+        quota = Coordinator(capacity=20, concurrency=3, pending=3, spacing=0)
+        deadline = time.monotonic() + 2
+        first = await quota.acquire(10, deadline=deadline)
+        oversized = asyncio.create_task(quota.acquire(25, deadline=deadline))
+        small = asyncio.create_task(quota.acquire(1, deadline=deadline))
+        await asyncio.sleep(0)
+        self.assertEqual(quota.snapshot()["queued"], 2)
+        self.assertFalse(small.done())
+        first.release(rejected=True)
+        oversized_permit = await oversized
+        self.assertEqual(quota.snapshot()["reserved_tokens"], 25)
+        self.assertFalse(small.done())
+        oversized_permit.release(rejected=True)
+        (await small).release()
+
+    async def test_backpressure_and_cancellation_clean_up(self):
+        quota = Coordinator(capacity=None, concurrency=1, pending=1, spacing=0)
+        deadline = time.monotonic() + 2
+        first = await quota.acquire(0, deadline=deadline)
+        queued = asyncio.create_task(quota.acquire(0, deadline=deadline))
+        await asyncio.sleep(0)
+        with self.assertRaises(QueueFull):
+            await quota.acquire(0, deadline=deadline)
+        queued.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await queued
+        self.assertEqual(quota.snapshot()["queued"], 0)
+        with self.assertRaises(QueueTimeout):
+            await quota.acquire(0, deadline=time.monotonic() + 0.01)
+        first.release()
+        (await quota.acquire(0, deadline=deadline)).release()
+        self.assertEqual(quota.snapshot()["active"], 0)
+
+    async def test_retry_not_before_is_a_minimum(self):
+        quota = Coordinator(capacity=None, concurrency=1, pending=1, spacing=0)
+        now = time.monotonic()
+        not_before = now + 0.02
+        quota.cooldown(now + 0.01)
+        permit = await quota.acquire(0, deadline=now + 2, not_before=not_before)
+        self.assertGreaterEqual(time.monotonic(), not_before)
+        permit.release()

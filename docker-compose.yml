@@ -1,0 +1,10 @@
+services:
+  gateway:
+    build: .
+    # Linux host networking keeps the loopback-only listener reachable from the host.
+    network_mode: host
+    environment:
+      GATEWAY_CONFIG: /gateway/config.yaml
+      UPSTREAM_BASE_URL: "${UPSTREAM_BASE_URL:?Set UPSTREAM_BASE_URL to the trusted upstream origin}"
+    volumes:
+      - ./config.yaml:/gateway/config.yaml:ro

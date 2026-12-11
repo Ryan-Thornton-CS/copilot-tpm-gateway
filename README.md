@@ -1,0 +1,70 @@
+# Copilot TPM Gateway
+
+A local, asynchronous FastAPI reverse proxy for VS Code Copilot BYOK. It shares an admission queue across requests, paces upstream calls, and retries explicit pre-response rate-limit rejections. Copilot uses its existing model protocol and retains the API key. The gateway does not run agents, translate APIs, inject stream events, or change prompts, settings, outputs, or context.
+
+## Run locally
+
+Python 3.11 or newer is required. Set the upstream **origin** in your environment or local `.env`. For an existing endpoint like `https://provider.example/v1/chat/completions`, set `UPSTREAM_BASE_URL=https://provider.example` and retain the full API path in the VS Code URL.
+
+**Windows PowerShell**, from the checkout:
+
+```powershell
+py -3 -m venv .venv
+& ./.venv/Scripts/python.exe -m pip install -e .
+Copy-Item config.example.yaml config.yaml
+$env:UPSTREAM_BASE_URL = 'https://provider.example'
+& ./.venv/Scripts/copilot-tpm-gateway.exe
+```
+
+**WSL / Linux**:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+cp config.example.yaml config.yaml
+export UPSTREAM_BASE_URL=https://provider.example
+.venv/bin/copilot-tpm-gateway
+```
+
+Run the gateway where the VS Code extension can reach its listener. If Windows VS Code cannot reach a WSL listener at `127.0.0.1`, use the native Windows command or VS Code Remote – WSL with the gateway and Copilot extension in the same environment.
+
+For Docker on Linux (or Docker Desktop with host networking enabled), set the same environment value and copy the example config as above, then run `docker compose up --build`. The container uses loopback on the host network; it does not publish a port on all interfaces.
+
+## Point VS Code BYOK at the gateway
+
+1. In the Command Palette, open **Chat: Manage Language Models** → **Add Models** → **Custom Endpoint**. If you already use a Custom Endpoint, edit that provider/model instead. Organization policy can restrict BYOK.
+2. Keep the same model ID, API type, capabilities, and provider key. Change only the model URL's scheme and authority to `http://127.0.0.1:8000`. Use the complete path (for example `/v1/chat/completions`, `/v1/responses`, or `/v1/messages` if that is the real provider path) to avoid VS Code resolving a different API URL. If you use model discovery, change its base URL's authority too.
+3. If the provider needs a specific authentication header, keep it configured explicitly in VS Code. For example, moving an Azure OpenAI endpoint to localhost may change VS Code's inferred header: set `requestHeaders` to use `"api-key": "${apiKey}"` for an Azure API-key endpoint. Do not place the literal key in the gateway config or repository. Verify the selected model in a chat and check the gateway's metrics.
+
+See [VS Code's Custom Endpoint and authentication documentation](https://code.visualstudio.com/docs/agent-customization/model-providers). The gateway itself has no Copilot credentials and does not change Copilot settings.
+
+## Recovery and local budgeting
+
+- The provider's explicit HTTP 502 `tokens_per_minute_exceeded` and ordinary transient 429s are recoverable. A 503 must contain an explicit rate-limit or provider rejection marker; `Retry-After` alone on an ambiguous 502/503 is not enough. Known permanent quota/billing failures and non-rate-limit errors are passed through. An oversized or unreadable error that cannot be classified safely is not replayed.
+- Retry timing uses the longest recognized delay from the response, including seconds and HTTP dates in `Retry-After` and recognized nested timing fields. The fallback exponential cap only applies when the provider gave no usable delay. Optional positive jitter is added, never subtracted. One quota pool shares a monotonic cooldown that a later rejection can extend. A bounded FIFO queue, an upstream concurrency limit, and minimum spacing between starts prevent a rush when cooldown clears. An attempt holds its upstream slot through the end of its response stream; a rejected attempt releases it before waiting to retry.
+- The default local budget is 600,000 TPM minus 10% headroom (540,000 estimated tokens). The read-only heuristic estimates input from request bytes and reserves output using recognized limits or `default_output_tokens`. It is not a tokenizer; encoded, multimodal, or provider-specific requests can be poorly estimated. Active estimates count against the budget. Completed attempts settle for the next rolling 60 seconds using known usage when available; explicitly rejected attempts release their reservation. A request too large to fit the local estimate can start only when the token budget is otherwise empty and is charged its full estimated or actual usage. This is a pacing approximation, not a replica of the provider's burst accounting.
+- Usage reconciliation recognizes bounded identity-encoded usage in supported JSON responses and SSE events (OpenAI-style usage, Anthropic Messages, and Gemini usage metadata when present). If no reliable report arrives, the estimate stands. Set `rate_limit.proactive_throttling: false` for reactive-only cooldowns and concurrency control. For one quota, point all clients at the **same single gateway process**; do not start multiple workers or replicas for it.
+- The overall deadline covers body upload, queueing, retries, and downstream streaming. The queue limit also bounds each admission wait. The gateway will not retry earlier to fit a deadline: when it cannot re-admit a known rejection within its limits and no later attempt has started, it returns the last complete rejection; otherwise a pre-response timeout can return a gateway error. A final failure gets at most one second to flush if the deadline has already elapsed. If VS Code has a shorter deadline, its cancellation wins. There is no synthetic heartbeat or early SSE header to keep it waiting, so transparent recovery is limited by the client's own timeout.
+
+## Transport and operations
+
+- No request or inference response is rewritten. HTTP connection/framing headers are filtered; outbound `Host` is derived from the configured upstream. Paths (including encoded segments) and query bytes are forwarded as presented by ASGI. The downstream and upstream HTTP/TLS connections are distinct; HTTP chunk boundaries may differ. A bare trailing `?` is indistinguishable from no query in the ASGI request metadata. WebSockets, CONNECT tunnels, HTTP trailers, and upgrades are not supported.
+- Successful SSE and compressed responses are forwarded as raw bytes, incrementally. Network failures, incomplete replies, and errors after response headers commit are **never** automatically replayed. An interrupted stream is left incomplete, not replaced with a successful-looking terminator. Clients can cancel queued, cooling, or streaming requests.
+- Request bodies are retained for replay, with large ones spooled to the local temporary directory. Per-request and aggregate bounds prevent unbounded buffering; reserve disk space for the configured aggregate limit. Configuring `max_pending_requests` and `max_concurrent_upstream_requests` controls load, not the number of agents using the gateway.
+- Use the provided single-worker launcher. It binds to loopback, uses a single trusted upstream, verifies upstream TLS, does not use ambient proxy settings, and does not follow upstream redirects. HTTPS is required for non-loopback upstreams. For remote access put an independently authenticated, TLS-enabled reverse proxy in front of the loopback listener. Do not expose the listener unauthenticated.
+- `GET /_gateway/health` is a liveness check, not a provider probe. `GET /_gateway/metrics` returns process-local JSON metrics including request outcomes, in-flight and queued work, local utilization, retry/recovery and cancellation counters, and wait averages. Wait averages include successful admissions/retries only; values restart with the process. Logs use named events and counters and never include URLs, prompts, responses, or authorization values. There is no external telemetry.
+
+The default configuration file is `config.yaml` in the working directory. Override its location with `GATEWAY_CONFIG`. The example lists supported options. Setting a custom trusted CA is optional; certificate validation is never disabled.
+
+## Develop and test
+
+```text
+python -m pip install -e ".[dev]"
+python -m pytest
+python -m ruff check app tests
+python -m ruff format --check app tests
+```
+
+The mock-provider suite uses local HTTP sockets. It includes a real 15-second exact 502 acceptance test, request and response byte comparisons, compressed payloads, stream interruption and disconnects, cooldown and budget enforcement, and runs from 10 through 100 concurrent callers. It needs no real provider keys or Copilot account.
+
+Implementation references: [FastAPI raw responses and streaming](https://fastapi.tiangolo.com/advanced/custom-response/), [HTTPX asynchronous streaming](https://www.python-httpx.org/async/), and [asyncio deadlines and cancellation](https://docs.python.org/3/library/asyncio-task.html).
