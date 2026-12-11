@@ -1,6 +1,7 @@
 .git
 .venv
 .env
+**/chatLanguageModels.json
 .pytest_cache
 .ruff_cache
 **/__pycache__

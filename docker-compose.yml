@@ -8,3 +8,19 @@ services:
       UPSTREAM_BASE_URL: "${UPSTREAM_BASE_URL:?Set UPSTREAM_BASE_URL to the trusted upstream origin}"
     volumes:
       - ./config.yaml:/gateway/config.yaml:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          from http.client import HTTPConnection;
+          from app.config import load_settings;
+          server = load_settings().server;
+          conn = HTTPConnection(server.host, server.port, timeout=2);
+          conn.request('GET', '/_gateway/health');
+          raise SystemExit(conn.getresponse().status != 200)
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s

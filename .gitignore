@@ -1,6 +1,7 @@
 /.venv/
 /config.yaml
 /.env
+chatLanguageModels.json
 __pycache__/
 *.egg-info/
 /.pytest_cache/

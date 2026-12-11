@@ -303,13 +303,22 @@ async def test_error_above_inspection_limit_preserves_every_byte_without_replay(
 
 async def test_exact_502_tpm_rejection_waits_at_least_15_seconds_then_replays_original():
     original = b'{"model": "unmodified", "messages": [{"content": "test fixture"}]}\n'
+    auth_headers = {
+        b"authorization": b"Bearer fixture-only",
+        b"api-key": b"fixture-azure-key",
+        b"x-api-key": b"fixture-custom-key",
+    }
     observed = []
+    observed_auth = []
     rejected_at = None
 
     async def upstream(scope, receive, send):
         nonlocal rejected_at
         body = await request_body(receive)
         observed.append((scope["raw_path"], scope["query_string"], body, monotonic()))
+        observed_auth.append(
+            {name: value for name, value in scope["headers"] if name in auth_headers}
+        )
         if len(observed) == 1:
             rejected_at = monotonic()
             await json_response(send, 502, TPM_ERROR)
@@ -319,7 +328,9 @@ async def test_exact_502_tpm_rejection_waits_at_least_15_seconds_then_replays_or
     async with gateway(
         upstream, queue={"max_wait_seconds": 20}, timeouts={"overall_request_seconds": 22}
     ) as client:
-        response = await client.post("/v1/chat/completions?opaque=1", content=original)
+        response = await client.post(
+            "/v1/chat/completions?opaque=1", content=original, headers=auth_headers
+        )
         assert response.status_code == 200
         assert response.content == b'{"result":"successful inference"}\n'
         metrics = await metrics_when(
@@ -334,6 +345,7 @@ async def test_exact_502_tpm_rejection_waits_at_least_15_seconds_then_replays_or
         assert metrics["retry_wait_seconds_avg"] >= 15
 
     assert len(observed) == 2
+    assert observed_auth == [auth_headers, auth_headers]
     first, second = observed
     assert first[:3] == second[:3] == (b"/v1/chat/completions", b"opaque=1", original)
     assert rejected_at is not None

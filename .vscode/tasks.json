@@ -1,0 +1,38 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Gateway: Start Docker",
+      "type": "process",
+      "command": "docker",
+      "args": ["compose", "up", "--build", "--detach", "--wait", "--wait-timeout", "60"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "dependsOn": "Gateway: Prepare local configuration",
+      "runOptions": { "runOn": "folderOpen" },
+      "presentation": { "reveal": "always", "focus": false, "panel": "dedicated" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Gateway: Prepare local configuration",
+      "type": "process",
+      "command": "sh",
+      "args": [
+        "-ec",
+        "if [ ! -e config.yaml ]; then cp config.example.yaml config.yaml; fi; if [ ! -e .env ]; then cp .env.example .env; fi"
+      ],
+      "windows": {
+        "command": "powershell.exe",
+        "args": [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$ErrorActionPreference = 'Stop'; if (-not (Test-Path -LiteralPath 'config.yaml')) { Copy-Item -LiteralPath 'config.example.yaml' -Destination 'config.yaml' }; if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example' -Destination '.env' }"
+        ]
+      },
+      "options": { "cwd": "${workspaceFolder}" },
+      "hide": true,
+      "problemMatcher": []
+    }
+  ]
+}

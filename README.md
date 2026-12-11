@@ -28,7 +28,13 @@ export UPSTREAM_BASE_URL=https://provider.example
 
 Run the gateway where the VS Code extension can reach its listener. If Windows VS Code cannot reach a WSL listener at `127.0.0.1`, use the native Windows command or VS Code Remote – WSL with the gateway and Copilot extension in the same environment.
 
-For Docker on Linux (or Docker Desktop with host networking enabled), set the same environment value and copy the example config as above, then run `docker compose up --build`. The container uses loopback on the host network; it does not publish a port on all interfaces.
+The Docker image uses Debian Linux. Use Docker Engine on Linux, or Docker Desktop 4.34 or newer in Linux-container mode with [host networking enabled](https://docs.docker.com/engine/network/drivers/host/#docker-desktop). For a manual launch, set the same environment value, copy the example config as above, and run `docker compose up --build`. The container uses loopback on the host network; it does not publish a port on all interfaces.
+
+### Start Docker when VS Code opens the repository
+
+With the Docker engine running, open the repository folder in VS Code and [allow automatic tasks](https://code.visualstudio.com/docs/debugtest/tasks#_control-automatic-task-execution) for this trusted workspace. The **Gateway: Start Docker** task creates local `config.yaml` and `.env` from the examples if needed and never replaces existing ones.
+
+On first setup, fill in `UPSTREAM_BASE_URL` in the local `.env` with the provider's HTTPS origin (no API path or key). Then run **Tasks: Run Task → Gateway: Start Docker**, or reopen the folder. After that, opening the folder starts or reuses the Linux Compose service in the background and waits for its local health check. Closing VS Code leaves it running; use `docker compose stop` to stop it.
 
 ## Point VS Code BYOK at the gateway
 
@@ -36,7 +42,9 @@ For Docker on Linux (or Docker Desktop with host networking enabled), set the sa
 2. Keep the same model ID, API type, capabilities, and provider key. Change only the model URL's scheme and authority to `http://127.0.0.1:8000`. Use the complete path (for example `/v1/chat/completions`, `/v1/responses`, or `/v1/messages` if that is the real provider path) to avoid VS Code resolving a different API URL. If you use model discovery, change its base URL's authority too.
 3. If the provider needs a specific authentication header, keep it configured explicitly in VS Code. For example, moving an Azure OpenAI endpoint to localhost may change VS Code's inferred header: set `requestHeaders` to use `"api-key": "${apiKey}"` for an Azure API-key endpoint. Do not place the literal key in the gateway config or repository. Verify the selected model in a chat and check the gateway's metrics.
 
-See [VS Code's Custom Endpoint and authentication documentation](https://code.visualstudio.com/docs/agent-customization/model-providers). The gateway itself has no Copilot credentials and does not change Copilot settings.
+Keep the model's `apiKey` in your local VS Code `chatLanguageModels.json` configuration (or use a VS Code secret input reference there). Copilot sends the key in the outbound HTTP header it selects or that you configure: for example, `Authorization: Bearer …`, `api-key`, or `x-api-key`. The gateway forwards that header unchanged on every attempt to the configured HTTPS upstream. It does not extract or store the key separately, add it to logs, or require a Docker secret or environment variable for it. The default VS Code-to-gateway connection is HTTP on loopback; the gateway makes a separate, certificate-verified HTTPS connection upstream.
+
+See [VS Code's Custom Endpoint and authentication documentation](https://code.visualstudio.com/docs/agent-customization/model-providers).
 
 ## Recovery and local budgeting
 
