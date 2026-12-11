@@ -439,6 +439,56 @@ async def test_provider_cooldown_shared_by_new_clients_and_retry_admissions_are_
     assert min(right - left for left, right in pairwise(re_admissions)) >= 0.025
 
 
+async def test_overloaded_503_does_not_block_an_unrelated_caller():
+    calls = []
+
+    async def upstream(scope, receive, send):
+        await request_body(receive)
+        calls.append(scope["path"])
+        if len(calls) == 1:
+            await json_response(send, 503, {"type": "overloaded_error", "retry_after_seconds": 0.5})
+        else:
+            await respond(send)
+
+    async with gateway(upstream) as client:
+        original = asyncio.create_task(client.post("/original"))
+        try:
+            metrics = await metrics_when(client, rate_limit_rejections=1)
+            assert metrics["cooldown_seconds"] == 0
+            assert (await client.post("/other")).status_code == 200
+            assert (await original).status_code == 200
+        finally:
+            original.cancel()
+            await asyncio.gather(original, return_exceptions=True)
+    assert calls == ["/original", "/other", "/original"]
+
+
+async def test_non_json_502_is_forwarded_before_upstream_finishes():
+    finish = asyncio.Event()
+    first = b"ordinary upstream failure"
+
+    async def upstream(scope, receive, send):
+        await request_body(receive)
+        await send({"type": "http.response.start", "status": 502, "headers": []})
+        await send({"type": "http.response.body", "body": first, "more_body": True})
+        await finish.wait()
+        await send({"type": "http.response.body", "body": b" (details)"})
+
+    async with gateway(upstream) as client:
+        try:
+            async with asyncio.timeout(2), client.stream("POST", "/model") as response:
+                assert response.status_code == 502
+                chunks = response.aiter_raw()
+                received = bytearray()
+                while len(received) < len(first):
+                    received.extend(await anext(chunks))
+                assert received == first
+                finish.set()
+                assert b"".join([chunk async for chunk in chunks]) == b" (details)"
+        finally:
+            finish.set()
+
+
 async def test_proactive_reservation_blocks_then_usage_reconciliation_releases_capacity():
     first_started = asyncio.Event()
     complete_first = asyncio.Event()

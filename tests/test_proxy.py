@@ -1,9 +1,52 @@
 import asyncio
+from io import BytesIO
 from threading import Event
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app import proxy
+from app.config import Settings
+
+
+@pytest.mark.parametrize(
+    ("error", "charged"),
+    [
+        (httpx.ConnectError, 0),
+        (httpx.PoolTimeout, 0),
+        (httpx.ConnectTimeout, 0),
+        (httpx.ReadTimeout, 540_000),
+    ],
+)
+async def test_charge_only_if_provider_may_have_received_request(error, charged):
+    calls = 0
+
+    async def fail(request):
+        nonlocal calls
+        calls += 1
+        raise error("fixture failure", request=request)
+
+    async def send(message):
+        pass
+
+    gateway = proxy.Gateway(
+        Settings.model_validate({"upstream": {"base_url": "https://example.invalid"}})
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as client:
+        scope = {
+            "app": SimpleNamespace(state=SimpleNamespace(upstream_client=client)),
+            "headers": [],
+            "method": "POST",
+            "raw_path": b"/model",
+        }
+        upload = proxy.Upload(BytesIO(), 1024)
+        await upload.append(b"{}")
+        await gateway.forward(
+            scope, proxy.Downstream(send), upload, 540_000, gateway.coordinator.clock() + 2
+        )
+    assert calls == 1
+    assert gateway.metrics()["estimated_tokens"] == charged
 
 
 def test_transfer_coding_does_not_forward_stale_content_length():

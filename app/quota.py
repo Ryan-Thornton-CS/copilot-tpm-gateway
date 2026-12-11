@@ -61,6 +61,7 @@ class Coordinator:
         self._pending: deque[asyncio.Event] = deque()
         self._cooldown_until = -math.inf
         self._next_admission = -math.inf
+        self._pace_backlog = False
 
     async def acquire(self, cost: int, *, deadline: float, not_before: float = 0) -> Permit:
         cost = max(0, cost) if self._capacity is not None else 0
@@ -68,6 +69,7 @@ class Coordinator:
         if now >= deadline:
             raise QueueTimeout
         if not self._pending and self._ready_at(now, cost, not_before) <= now:
+            self._pace_backlog = False  # No backlog remains to drain.
             return self._admit(now, cost)
         if len(self._pending) >= self._max_pending:
             raise QueueFull
@@ -104,6 +106,7 @@ class Coordinator:
         """Extend the provider-wide cooldown to an absolute monotonic time."""
         if until > self._cooldown_until:
             self._cooldown_until = until
+            self._pace_backlog = True
             self._wake_head()
 
     def snapshot(self) -> dict[str, int | float | None]:
@@ -134,6 +137,7 @@ class Coordinator:
         missing = required + self._reserved + self._spent - self._capacity
         if missing <= 0:
             return time_barrier
+        self._pace_backlog = True
         if missing > self._spent:
             return math.inf  # An active reservation must be released first.
         for expires_at, tokens in self._completed:
@@ -145,7 +149,10 @@ class Coordinator:
     def _admit(self, now: float, cost: int) -> Permit:
         self._active += 1
         self._reserved += cost
-        self._next_admission = now + self._spacing
+        if self._pace_backlog:
+            self._next_admission = now + self._spacing
+            # The admitted head is still in _pending until acquire's finally.
+            self._pace_backlog = len(self._pending) > 1
         return Permit(self, cost)
 
     def _release(self, cost: int, actual: int | None) -> None:

@@ -7,6 +7,14 @@ from app.quota import Coordinator, QueueFull, QueueTimeout
 
 
 class CoordinatorTests(IsolatedAsyncioTestCase):
+    async def test_idle_budget_does_not_space_requests(self):
+        quota = Coordinator(capacity=540_000, concurrency=20, pending=10, spacing=60)
+        deadline = time.monotonic() + 1
+        for _ in range(3):
+            permit = await quota.acquire(100, deadline=deadline)
+            permit.release(100)
+        self.assertEqual(quota.snapshot()["estimated_tokens"], 300)
+
     async def test_shared_cooldown_can_extend_and_release_in_fifo_order(self):
         quota = Coordinator(capacity=None, concurrency=10, pending=10, spacing=0.02)
         started = []

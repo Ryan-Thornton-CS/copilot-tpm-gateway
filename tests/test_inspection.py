@@ -49,7 +49,7 @@ def test_longest_delay_across_http_date_numeric_and_nested_fields():
         (400, b'{"type":"rate_limit_error"}', None),
         (502, b'{"message":"upstream glitch"}', None),
         (503, b'{"message":"upstream unavailable"}', None),
-        (503, b'{"error":{"type":"overloaded_error"}}', Rejection(1.5)),
+        (503, b'{"error":{"type":"overloaded_error"}}', Rejection(1.5, shared_quota=False)),
     ],
 )
 def test_retry_classification_does_not_infer_rejection_from_retry_after(status, body, expected):

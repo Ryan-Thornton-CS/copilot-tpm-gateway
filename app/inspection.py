@@ -16,6 +16,7 @@ import httpx
 @dataclass(frozen=True, slots=True)
 class Rejection:
     delay: float | None
+    shared_quota: bool = True
 
 
 _RATE_LIMIT_MARKERS = {
@@ -189,6 +190,7 @@ def detect(
     if decoded is None:
         return None
     rate_limited = status == 429
+    overloaded = False
     delays = []
     parsed = _json_object(decoded)
     content_type = headers.get("content-type", "").partition(";")[0].strip().lower()
@@ -211,8 +213,10 @@ def detect(
                 and any(phrase in message.lower() for phrase in _PERMANENT_MESSAGES)
             ):
                 return None
-            if markers & _RATE_LIMIT_MARKERS or status == 503 and markers & _OVERLOAD_MARKERS:
+            if markers & _RATE_LIMIT_MARKERS:
                 rate_limited = True
+            if status == 503 and markers & _OVERLOAD_MARKERS:
+                overloaded = True
             for key, value in error.items():
                 field = key.lower()
                 if field in _SECOND_FIELDS:
@@ -225,7 +229,7 @@ def detect(
                 if delay is not None:
                     delays.append(delay)
 
-    if not rate_limited:
+    if not (rate_limited or overloaded):
         return None
     wall_time = time.time() if now is None else now
     for value in headers.get_list("retry-after"):
@@ -235,7 +239,7 @@ def detect(
         for value in headers.get_list(name):
             if (milliseconds := _number(value)) is not None:
                 delays.append(milliseconds / 1000)
-    return Rejection(max(delays, default=None))
+    return Rejection(max(delays, default=None), shared_quota=rate_limited)
 
 
 def _token_count(value: object) -> int | None:

@@ -167,12 +167,21 @@ async def wait_for_disconnect(receive: Receive) -> None:
         pass
 
 
-async def peek_error(stream: AsyncIterator[bytes], limit: int) -> tuple[bytes, bytes | None]:
-    """Return complete bytes, or a bounded prefix and the overflowing transport chunk."""
+async def peek_error(
+    stream: AsyncIterator[bytes], limit: int, *, require_object: bool
+) -> tuple[bytes, bytes | None]:
+    """Stop reading once the limit or a definitely non-JSON 5xx body rules out replay."""
     prefix = bytearray()
     async for chunk in stream:
         if len(prefix) + len(chunk) > limit:
             return bytes(prefix), chunk
+        if require_object:
+            first = chunk.lstrip(b" \t\r\n")[:1]
+            if first:
+                # Retain potential UTF BOMs and UTF-16/32 JSON for the full decoder.
+                if first not in (b"{", b"\xef", b"\xfe", b"\xff", b"\x00"):
+                    return bytes(prefix), chunk
+                require_object = False
         prefix.extend(chunk)
     return bytes(prefix), None
 
@@ -399,10 +408,9 @@ class Gateway:
         headers = [(name, value) for name, value in end_to_end(scope["headers"]) if name != b"host"]
         not_before = 0.0
         rejected_at = 0.0
+        shared_wait = False
         for attempt in range(1, settings.retry.max_attempts + 1):
-            if not_before and not (
-                settings.rate_limit.enabled and settings.rate_limit.shared_cooldown
-            ):
+            if not_before and not shared_wait:
                 await asyncio.sleep(max(0.0, not_before - clock()))
             queued_at = clock()
             permit = await self.coordinator.acquire(
@@ -431,24 +439,34 @@ class Gateway:
                 )
                 request.url = OriginWithRawTarget(self.origin, target)
                 request.method = scope["method"]
-                response = await client.send(request, stream=True, follow_redirects=False)
+                try:
+                    response = await client.send(request, stream=True, follow_redirects=False)
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                    actual = 0  # No inference request was transmitted. Do not replay it.
+                    raise
                 raw_headers = end_to_end(response.headers.raw)
                 status = response.status_code
                 stream = response.aiter_raw()
 
                 if status in INSPECT_STATUSES:
-                    body, overflow = await peek_error(stream, settings.buffers.error_bytes)
+                    body, passthrough_chunk = await peek_error(
+                        stream,
+                        settings.buffers.error_bytes,
+                        require_object=status != 429
+                        and response.headers.get("content-encoding", "identity").strip().lower()
+                        in ("", "identity"),
+                    )
                     rejection = (
                         detect(status, response.headers, body, limit=settings.buffers.error_bytes)
-                        if overflow is None
+                        if passthrough_chunk is None
                         else None
                     )
                     if rejection is None:
                         await downstream.start(status, raw_headers)
                         if body:
                             await downstream.chunk(body, more=True)
-                        if overflow is not None:
-                            await downstream.chunk(overflow, more=True)
+                        if passthrough_chunk is not None:
+                            await downstream.chunk(passthrough_chunk, more=True)
                             async for chunk in stream:
                                 await downstream.chunk(chunk, more=True)
                         await downstream.chunk(b"", more=False)
@@ -466,7 +484,12 @@ class Gateway:
                         )
                     jitter = settings.retry.jitter_seconds * (1.0 - random.random())
                     not_before = rejected_at + delay + jitter
-                    if settings.rate_limit.enabled and settings.rate_limit.shared_cooldown:
+                    shared_wait = (
+                        settings.rate_limit.enabled
+                        and settings.rate_limit.shared_cooldown
+                        and rejection.shared_quota
+                    )
+                    if shared_wait:
                         self.coordinator.cooldown(rejected_at + delay)
                     LOG.warning(
                         "upstream_rate_limit status=%d attempt=%d delay_seconds=%.3f queued=%d",
