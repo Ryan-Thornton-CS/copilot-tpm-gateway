@@ -221,9 +221,12 @@ class Gateway:
             concurrency=queue.max_concurrent_upstream_requests,
             pending=queue.max_pending_requests,
             spacing=queue.admission_spacing_seconds,
+            fresh_priority_after=queue.fresh_priority_after_seconds,
             clock=lambda: asyncio.get_running_loop().time(),
         )
+        self._intake_limit = queue.max_pending_requests + queue.max_concurrent_upstream_requests
         self.handling = 0
+        self.backing_off = 0
         self.buffered = 0
         self.received = 0
         self.successful = 0
@@ -243,6 +246,7 @@ class Gateway:
             "received": self.received,
             "successful": self.successful,
             "handling": self.handling,
+            "backing_off": self.backing_off,
             "buffered_request_bytes": self.buffered,
             "rate_limit_rejections": self.rate_limit_rejections,
             "recovered": self.recovered,
@@ -267,9 +271,8 @@ class Gateway:
             await downstream.error(405, "unsupported_http_upgrade_or_tunnel")
             return
         settings = self.settings
-        queue = settings.queue
         # Limit requests before body intake as well as in the admission scheduler.
-        if self.handling >= queue.max_pending_requests + queue.max_concurrent_upstream_requests:
+        if self.handling - self.backing_off >= self._intake_limit:
             self.unrecoverable += 1
             await downstream.error(503, "gateway_queue_full")
             return
@@ -416,14 +419,28 @@ class Gateway:
         not_before = 0.0
         rejected_at = 0.0
         shared_wait = False
+        jitter = 0.0
         for attempt in range(1, settings.retry.max_attempts + 1):
-            if not_before and not shared_wait:
-                await asyncio.sleep(max(0.0, not_before - clock()))
+            # A shared cooldown blocks everyone, but a retry's jitter must not.
+            if (not shared_wait or jitter > 0) and (remaining := not_before - clock()) > 0:
+                # Retain a separate, bounded pool of uploads for delayed retries.
+                if self.backing_off >= self._intake_limit:
+                    raise QueueFull
+                self.backing_off += 1
+                try:
+                    # Event-loop timers can wake before the requested time.
+                    while remaining > 0:
+                        await asyncio.sleep(remaining)
+                        remaining = not_before - clock()
+                finally:
+                    self.backing_off -= 1
             queued_at = clock()
+            wait_started_at = rejected_at if shared_wait else queued_at
             permit = await self.coordinator.acquire(
                 cost,
-                deadline=min(deadline, queued_at + settings.queue.max_wait_seconds),
+                deadline=min(deadline, wait_started_at + settings.queue.max_wait_seconds),
                 not_before=not_before,
+                priority=attempt - 1,
             )
             admitted = clock()
             self.admissions += 1
@@ -455,7 +472,8 @@ class Gateway:
                 status = response.status_code
                 stream = response.aiter_raw()
 
-                if status in INSPECT_STATUSES:
+                media_type = response.headers.get("content-type", "").partition(";")[0]
+                if status in INSPECT_STATUSES and media_type.strip().lower() != "text/event-stream":
                     body, passthrough_chunk = await peek_error(
                         stream,
                         settings.buffers.error_bytes,
@@ -506,13 +524,15 @@ class Gateway:
                         self.coordinator.snapshot()["queued"],
                     )
                     stored = BufferedResponse(status, raw_headers, body)
+                    retry_deadline = deadline
+                    if shared_wait:
+                        retry_deadline = min(
+                            deadline, rejected_at + settings.queue.max_wait_seconds
+                        )
                     if (
                         not settings.retry.enabled
                         or attempt >= settings.retry.max_attempts
-                        or (
-                            not_before
-                            >= min(deadline, rejected_at + settings.queue.max_wait_seconds)
-                        )
+                        or not_before >= retry_deadline
                     ):
                         await downstream.complete(stored)
                         self.exposed_rate_limits += 1

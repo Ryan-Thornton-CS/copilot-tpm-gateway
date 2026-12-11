@@ -54,6 +54,77 @@ async def test_charge_only_if_provider_may_have_received_request(error, charged)
     assert gateway.metrics()["estimated_tokens"] == charged
 
 
+async def test_early_backoff_wakeup_does_not_drop_retry_when_queue_is_full(monkeypatch):
+    gateway = proxy.Gateway(
+        Settings.model_validate(
+            {
+                "upstream": {"base_url": "https://example.invalid"},
+                "rate_limit": {
+                    "proactive_throttling": True,
+                    "tokens_per_minute": 10,
+                    "safety_headroom_percent": 0,
+                },
+                "queue": {"max_concurrent_upstream_requests": 2, "max_pending_requests": 1},
+            }
+        )
+    )
+    coordinator = gateway.coordinator
+    now = coordinator.clock()
+    deadline = now + 10
+    coordinator.clock = lambda: now
+    active = await coordinator.acquire(6, deadline=deadline)
+    fresh = None
+    real_sleep = asyncio.sleep
+    sleeps = []
+    statuses = []
+
+    async def upstream(request):
+        nonlocal fresh
+        if fresh is None:
+            fresh = asyncio.create_task(coordinator.acquire(6, deadline=deadline))
+            await real_sleep(0)
+            return httpx.Response(
+                502,
+                stream=httpx.ByteStream(
+                    b'{"code":"tokens_per_minute_exceeded","retry_after_seconds":2}'
+                ),
+            )
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    async def sleep_at_most_one_second(seconds):
+        nonlocal now
+        assert gateway.backing_off == 1
+        assert coordinator.snapshot()["queued"] == 1
+        sleeps.append(seconds)
+        now += min(1, seconds)
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+
+    monkeypatch.setattr(proxy.asyncio, "sleep", sleep_at_most_one_second)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            scope = {
+                "app": SimpleNamespace(state=SimpleNamespace(upstream_client=client)),
+                "headers": [],
+                "method": "POST",
+                "raw_path": b"/model",
+            }
+            await gateway.forward(
+                scope, proxy.Downstream(send), proxy.Upload(BytesIO(), 1024), 4, deadline
+            )
+    finally:
+        if fresh is not None:
+            fresh.cancel()
+            await asyncio.gather(fresh, return_exceptions=True)
+        active.release()
+
+    assert statuses == [200]
+    assert sleeps == [2, 1]
+    assert gateway.backing_off == 0
+
+
 def test_transfer_coding_does_not_forward_stale_content_length():
     assert proxy.end_to_end(
         [

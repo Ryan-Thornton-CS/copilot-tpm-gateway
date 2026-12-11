@@ -7,6 +7,98 @@ from app.quota import Coordinator, QueueFull, QueueTimeout
 
 
 class CoordinatorTests(IsolatedAsyncioTestCase):
+    async def test_higher_priority_runs_first_and_equal_priority_stays_fifo(self):
+        quota = Coordinator(capacity=None, concurrency=1, pending=5, spacing=0)
+        deadline = time.monotonic() + 2
+        active = await quota.acquire(0, deadline=deadline)
+        order = []
+
+        async def request(name, priority):
+            permit = await quota.acquire(0, deadline=deadline, priority=priority)
+            order.append(name)
+            permit.release()
+
+        entries = [("fresh", 0), ("a", 1), ("b", 1), ("c", 2), ("d", 3)]
+        tasks = [asyncio.create_task(request(name, priority)) for name, priority in entries]
+        await asyncio.sleep(0)
+        self.assertEqual(quota.snapshot()["queued"], 5)
+        active.release()
+        await asyncio.gather(*tasks)
+        self.assertEqual(order, ["d", "c", "a", "b", "fresh"])
+
+    async def test_cancelling_highest_bucket_and_middle_waiter_preserves_fifo(self):
+        quota = Coordinator(capacity=None, concurrency=1, pending=5, spacing=0)
+        deadline = time.monotonic() + 2
+        active = await quota.acquire(0, deadline=deadline)
+        order = []
+
+        async def request(name, priority):
+            permit = await quota.acquire(0, deadline=deadline, priority=priority)
+            order.append(name)
+            permit.release()
+
+        entries = [("fresh", 0), ("first", 2), ("middle", 2), ("last", 2), ("highest", 99)]
+        tasks = {name: asyncio.create_task(request(name, priority)) for name, priority in entries}
+        await asyncio.sleep(0)
+        for name in ("highest", "middle"):
+            task = tasks.pop(name)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(quota.snapshot()["queued"], 3)
+        active.release()
+        await asyncio.gather(*tasks.values())
+        self.assertEqual(order, ["first", "last", "fresh"])
+        self.assertEqual(quota.snapshot()["queued"], 0)
+
+    async def test_aged_fresh_requests_go_first_without_resetting_retry_priority(self):
+        now = 100.0
+        quota = Coordinator(capacity=None, concurrency=1, pending=5, spacing=0, clock=lambda: now)
+        deadline = now + 60
+        active = await quota.acquire(0, deadline=deadline)
+        order = []
+
+        async def request(name, priority):
+            permit = await quota.acquire(0, deadline=deadline, priority=priority)
+            order.append(name)
+            permit.release()
+
+        tasks = [
+            asyncio.create_task(request(name, priority))
+            for name, priority in [("old-fresh", 0), ("first-retry", 1), ("third-retry", 3)]
+        ]
+        await asyncio.sleep(0)
+        now += 25
+        tasks.append(asyncio.create_task(request("new-fresh", 0)))
+        await asyncio.sleep(0)
+        now += 5
+        self.assertEqual(quota.snapshot()["oldest_fresh_queue_wait_seconds"], 30)
+        active.release()
+        await request("fourth-retry", 4)
+        await asyncio.gather(*tasks)
+        self.assertEqual(
+            order, ["old-fresh", "fourth-retry", "third-retry", "first-retry", "new-fresh"]
+        )
+        self.assertEqual(quota.snapshot()["oldest_fresh_queue_wait_seconds"], 0)
+
+    async def test_aging_wakes_fresh_request_while_queue_head_waits_for_backoff(self):
+        quota = Coordinator(
+            capacity=None, concurrency=1, pending=2, spacing=0, fresh_priority_after=0.02
+        )
+        now = time.monotonic()
+        retry = asyncio.create_task(
+            quota.acquire(0, deadline=now + 2, not_before=now + 0.25, priority=2)
+        )
+        await asyncio.sleep(0)
+        try:
+            fresh = await quota.acquire(0, deadline=now + 2)
+            self.assertFalse(retry.done())
+            fresh.release()
+        finally:
+            retry.cancel()
+            await asyncio.gather(retry, return_exceptions=True)
+
     async def test_idle_budget_does_not_space_requests(self):
         quota = Coordinator(capacity=540_000, concurrency=20, pending=10, spacing=60)
         deadline = time.monotonic() + 1

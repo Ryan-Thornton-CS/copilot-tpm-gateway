@@ -417,7 +417,11 @@ async def test_provider_cooldown_shared_by_new_clients_and_retry_admissions_are_
         else:
             await respond(send)
 
-    async with gateway(upstream, queue={"admission_spacing_seconds": 0.04}) as client:
+    async with gateway(
+        upstream,
+        rate_limit={"shared_cooldown": True},
+        queue={"admission_spacing_seconds": 0.04},
+    ) as client:
         retrying = asyncio.create_task(client.post("/original"))
         try:
             await metrics_when(client, rate_limit_rejections=1)
@@ -438,28 +442,252 @@ async def test_provider_cooldown_shared_by_new_clients_and_retry_admissions_are_
     assert min(right - left for left, right in pairwise(re_admissions)) >= 0.025
 
 
-async def test_overloaded_503_does_not_block_an_unrelated_caller():
+async def test_eligible_tpm_retries_pass_new_requests_and_keep_fifo_within_priority():
+    calls = []
+    started = {name: asyncio.Event() for name in ("a", "b", "c", "d")}
+    release = {name: asyncio.Event() for name in started}
+    delays = {"a": 1.5, "b": 0.25}
+    rejected_at = {}
+    retried_at = {}
+
+    async def upstream(scope, receive, send):
+        await request_body(receive)
+        name = scope["path"].removeprefix("/")
+        first = name not in calls
+        calls.append(name)
+        if first and name in started:
+            started[name].set()
+            await release[name].wait()
+        if first and name in delays:
+            rejected_at[name] = monotonic()
+            await json_response(
+                send,
+                502 if name == "a" else 429,
+                {**TPM_ERROR, "retry_after_seconds": delays[name]},
+            )
+        else:
+            if name in delays:
+                retried_at[name] = monotonic()
+            await respond(send)
+
+    async with gateway(
+        upstream,
+        queue={"max_concurrent_upstream_requests": 2, "max_wait_seconds": 4},
+        timeouts={"overall_request_seconds": 8},
+    ) as client:
+        tasks = {}
+        try:
+            for name in ("a", "b"):
+                tasks[name] = asyncio.create_task(client.post(f"/{name}"))
+                await asyncio.wait_for(started[name].wait(), 2)
+            for queued, name in enumerate(("c", "d", "e"), start=1):
+                tasks[name] = asyncio.create_task(client.post(f"/{name}"))
+                await metrics_when(client, queued=queued)
+
+            # Each rejection frees a slot immediately for work already queued.
+            for rejected, next_up in (("a", "c"), ("b", "d")):
+                release[rejected].set()
+                await asyncio.wait_for(started[next_up].wait(), 2)
+
+            # E was already queued, but both ready retries take priority over it.
+            # B's shorter delay lets it queue before A within the retry tier.
+            await metrics_when(client, queued=3, rate_limit_rejections=2, cooldown_seconds=0)
+            release["c"].set()
+            responses = await asyncio.gather(*(tasks[name] for name in ("a", "b", "c", "e")))
+            assert all(response.status_code == 200 for response in responses)
+            release["d"].set()
+            assert (await tasks["d"]).status_code == 200
+        finally:
+            for gate in release.values():
+                gate.set()
+            for task in tasks.values():
+                task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+    assert calls == ["a", "b", "c", "d", "b", "a", "e"]
+    for name, delay in delays.items():
+        assert retried_at[name] - rejected_at[name] >= delay
+
+
+async def test_immediate_retry_has_priority_even_when_the_pending_queue_is_full():
+    send_rejection = asyncio.Event()
     calls = []
 
     async def upstream(scope, receive, send):
         await request_body(receive)
         calls.append(scope["path"])
         if len(calls) == 1:
+            await send_rejection.wait()
+            await json_response(send, 502, {**TPM_ERROR, "retry_after_seconds": 0})
+        else:
+            await respond(send)
+
+    async with gateway(
+        upstream, queue={"max_concurrent_upstream_requests": 1, "max_pending_requests": 1}
+    ) as client:
+        original = asyncio.create_task(client.post("/original"))
+        await metrics_when(client, active=1)
+        fresh = asyncio.create_task(client.post("/fresh"))
+        try:
+            await metrics_when(client, queued=1)
+            send_rejection.set()
+            assert [response.status_code for response in await asyncio.gather(original, fresh)] == [
+                200,
+                200,
+            ]
+        finally:
+            send_rejection.set()
+            original.cancel()
+            fresh.cancel()
+            await asyncio.gather(original, fresh, return_exceptions=True)
+    assert calls == ["/original", "/original", "/fresh"]
+
+
+async def test_local_backoff_has_a_separate_bounded_capacity():
+    rejection = {**TPM_ERROR, "retry_after_seconds": 10}
+    headers = ((b"x-provider-rejection", b"true"),)
+
+    async def upstream(scope, receive, send):
+        await request_body(receive)
+        if scope["path"].startswith("/reject"):
+            await json_response(send, 502, rejection, headers)
+        else:
+            await respond(send)
+
+    async with gateway(
+        upstream,
+        queue={"max_pending_requests": 1, "max_concurrent_upstream_requests": 1},
+        timeouts={"overall_request_seconds": 15},
+    ) as client:
+        sleepers = []
+        try:
+            for count in (1, 2):
+                sleepers.append(asyncio.create_task(client.post(f"/reject/{count}")))
+                await metrics_when(client, backing_off=count, active=0, queued=0)
+
+            assert (await client.post("/fresh")).status_code == 200
+            overflow = await client.post("/reject/overflow")
+            assert overflow.status_code == 502
+            assert overflow.content == json.dumps(rejection).encode()
+            assert overflow.headers["x-provider-rejection"] == "true"
+            await metrics_when(client, backing_off=2, exposed_rate_limits=1, retries=0)
+        finally:
+            for request in sleepers:
+                request.cancel()
+            await asyncio.gather(*sleepers, return_exceptions=True)
+        await metrics_when(client, backing_off=0, handling=0, cancelled=2)
+
+
+async def test_shared_cooldown_does_not_block_fresh_requests_through_retry_jitter(monkeypatch):
+    monkeypatch.setattr("app.proxy.random.random", lambda: 0.0)
+    cooldown = 0.1
+    jitter = 0.5
+    send_rejection = asyncio.Event()
+    calls = []
+    rejected_at = 0.0
+
+    async def upstream(scope, receive, send):
+        nonlocal rejected_at
+        await request_body(receive)
+        calls.append((scope["path"], monotonic()))
+        if len(calls) == 1:
+            await send_rejection.wait()
+            rejected_at = monotonic()
+            await json_response(send, 502, {**TPM_ERROR, "retry_after_seconds": cooldown})
+        else:
+            await respond(send)
+
+    async with gateway(
+        upstream,
+        rate_limit={"shared_cooldown": True},
+        retry={"jitter_seconds": jitter},
+        queue={"max_concurrent_upstream_requests": 1},
+    ) as client:
+        tasks = [asyncio.create_task(client.post("/original"))]
+        try:
+            await metrics_when(client, active=1)
+            tasks.append(asyncio.create_task(client.post("/fresh")))
+            await metrics_when(client, queued=1)
+            send_rejection.set()
+            assert [response.status_code for response in await asyncio.gather(*tasks)] == [200, 200]
+        finally:
+            send_rejection.set()
+            for request in tasks:
+                request.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert [path for path, _ in calls] == ["/original", "/fresh", "/original"]
+    assert calls[1][1] - rejected_at >= cooldown
+    assert calls[2][1] - rejected_at >= cooldown + jitter
+
+
+async def test_overloaded_503_waits_outside_admission_queue():
+    calls = []
+
+    async def upstream(scope, receive, send):
+        await request_body(receive)
+        calls.append((scope["path"], monotonic()))
+        if len(calls) == 1:
             await json_response(send, 503, {"type": "overloaded_error", "retry_after_seconds": 0.5})
         else:
             await respond(send)
 
-    async with gateway(upstream) as client:
+    async with gateway(upstream, queue={"max_wait_seconds": 0.2}) as client:
         original = asyncio.create_task(client.post("/original"))
         try:
             metrics = await metrics_when(client, rate_limit_rejections=1)
             assert metrics["cooldown_seconds"] == 0
+            assert metrics["queued"] == 0
             assert (await client.post("/other")).status_code == 200
             assert (await original).status_code == 200
         finally:
             original.cancel()
             await asyncio.gather(original, return_exceptions=True)
-    assert calls == ["/original", "/other", "/original"]
+    assert [path for path, _ in calls] == ["/original", "/other", "/original"]
+    assert calls[-1][1] - calls[0][1] >= 0.5
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+async def test_sse_429_is_forwarded_without_replay(incremental):
+    finish = asyncio.Event()
+    if not incremental:
+        finish.set()
+    first = b'event: error\r\ndata: {"error":{"code":"insufficient_quota"}}\r\n\r\n'
+    last = b": end\r\n\r\n"
+    content_type = b"Text/Event-Stream; charset=utf-8"
+    attempts = 0
+
+    async def upstream(scope, receive, send):
+        nonlocal attempts
+        await request_body(receive)
+        attempts += 1
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 429,
+                "headers": [(b"content-type", content_type), (b"retry-after", b"0")],
+            }
+        )
+        await send({"type": "http.response.body", "body": first, "more_body": True})
+        await finish.wait()
+        await send({"type": "http.response.body", "body": last})
+
+    async with gateway(upstream) as client:
+        try:
+            async with asyncio.timeout(2), client.stream("POST", "/model") as response:
+                assert response.status_code == 429
+                assert response.headers["content-type"].encode() == content_type
+                assert response.headers["retry-after"] == "0"
+                seen = bytearray()
+                async for chunk in response.aiter_raw():
+                    seen.extend(chunk)
+                    if len(seen) >= len(first):
+                        finish.set()
+                assert seen == first + last
+        finally:
+            finish.set()
+        await metrics_when(client, active=0, retries=0, rate_limit_rejections=0)
+    assert attempts == 1
 
 
 async def test_non_json_502_is_forwarded_before_upstream_finishes():
@@ -589,7 +817,8 @@ async def test_concurrent_sse_is_forwarded_incrementally_and_byte_identically():
         assert results == [first + rest, first + rest]
 
 
-async def test_disconnect_during_cooldown_cancels_retry_and_cleans_queue():
+@pytest.mark.parametrize("shared_cooldown", [False, True])
+async def test_disconnect_during_cooldown_cancels_retry_and_cleans_queue(shared_cooldown):
     calls = []
 
     async def upstream(scope, receive, send):
@@ -600,10 +829,10 @@ async def test_disconnect_during_cooldown_cancels_retry_and_cleans_queue():
         else:
             await respond(send)
 
-    async with gateway(upstream) as client:
+    async with gateway(upstream, rate_limit={"shared_cooldown": shared_cooldown}) as client:
         request = asyncio.create_task(client.post("/disconnect-me"))
         try:
-            await metrics_when(client, rate_limit_rejections=1, queued=1)
+            await metrics_when(client, rate_limit_rejections=1, queued=int(shared_cooldown))
         finally:
             request.cancel()
             await asyncio.gather(request, return_exceptions=True)
@@ -673,7 +902,10 @@ async def test_retry_exhaustion_exposes_the_original_rejection_unchanged(stop_re
 
     limits = {
         "deadline": {"timeouts": {"overall_request_seconds": 0.25}},
-        "queue_wait": {"queue": {"max_wait_seconds": 0.25}},
+        "queue_wait": {
+            "queue": {"max_wait_seconds": 0.25},
+            "rate_limit": {"shared_cooldown": True},
+        },
         "max_attempts": {"retry": {"max_attempts": 1}},
     }
     async with gateway(upstream, **limits[stop_reason]) as client:

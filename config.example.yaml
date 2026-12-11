@@ -13,7 +13,7 @@ rate_limit:
   tokens_per_minute: 600000
   safety_headroom_percent: 10
   proactive_throttling: false
-  shared_cooldown: true
+  shared_cooldown: false # Set true only when rejections should pause the entire upstream pool.
   default_output_tokens: 4096
 
 retry:
@@ -28,6 +28,7 @@ queue:
   max_concurrent_upstream_requests: 20
   max_wait_seconds: 300
   admission_spacing_seconds: 0 # Optional spacing when draining a quota/cooldown backlog.
+  fresh_priority_after_seconds: 30 # Give the oldest fresh request priority after this queue wait.
 
 timeouts:
   connect_seconds: 30

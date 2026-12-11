@@ -51,7 +51,7 @@ class RateLimit(Section):
     tokens_per_minute: int = Field(default=600_000, gt=0)
     safety_headroom_percent: float = Field(default=10, ge=0, lt=100)
     proactive_throttling: bool = False
-    shared_cooldown: bool = True
+    shared_cooldown: bool = False
     default_output_tokens: int = Field(default=4096, ge=0)
 
     @property
@@ -74,6 +74,7 @@ class Queue(Section):
     max_concurrent_upstream_requests: int = Field(default=20, ge=1)
     max_wait_seconds: float = Field(default=300, gt=0)
     admission_spacing_seconds: float = Field(default=0, ge=0)
+    fresh_priority_after_seconds: float = Field(default=30, ge=0)
 
 
 class Timeouts(Section):
